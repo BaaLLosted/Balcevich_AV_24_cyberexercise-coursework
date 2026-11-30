@@ -1,0 +1,259 @@
+"""Базовый прототип курсового проекта. Python 3.10+, только стандартная библиотека."""
+import argparse
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+TEXT = {"type": "string", "minLength": 1}
+
+
+def obj(fields):
+    return {"type": "object", "properties": fields,
+            "required": list(fields), "additionalProperties": False}
+
+
+def arr(item, low=0, high=10):
+    return {"type": "array", "items": item, "minItems": low, "maxItems": high}
+
+
+STORY_SCHEMA = obj({
+    "title": TEXT, "organization": TEXT, "setting": TEXT,
+    "attacker_goal": {**TEXT, "description": "Цель злоумышленника: ущерб или выгода; не цель учения"},
+    "opening": TEXT,
+    "learning_goal": {**TEXT, "description": "Чему должны научиться участники киберучения"},
+})
+STEP_SCHEMA = obj({
+    "number": {"type": "integer", "minimum": 1, "maximum": 6},
+    "technique_id": TEXT, "action": TEXT, "prerequisite": TEXT,
+    "result": TEXT, "mapping_reason": TEXT,
+})
+ATTACK_SCHEMA = obj({"steps": arr(STEP_SCHEMA, 4, 6)})
+REVIEW_SCHEMA = obj({
+    "coherence": {"type": "integer", "minimum": 1, "maximum": 5},
+    "realism": {"type": "integer", "minimum": 1, "maximum": 5},
+    "educational_usefulness": {"type": "integer", "minimum": 1, "maximum": 5},
+    "issues": arr(obj({"step": {"type": "integer", "minimum": 0, "maximum": 6},
+                        "problem": TEXT, "recommendation": TEXT}), 0, 8),
+    "conclusion": TEXT,
+})
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def save(path, value):
+    path.write_text(dump(value), encoding="utf-8")
+
+
+def validate(value, schema, at="response"):
+    """Проверка используемого здесь подмножества JSON Schema без зависимостей."""
+    kind = schema["type"]
+    if kind == "object":
+        if not isinstance(value, dict):
+            raise ValueError(f"{at}: ожидался объект")
+        missing = set(schema["required"]) - value.keys()
+        extra = value.keys() - schema["properties"].keys()
+        if missing or extra:
+            raise ValueError(f"{at}: отсутствуют {sorted(missing)}, лишние {sorted(extra)}")
+        for key, sub in schema["properties"].items():
+            validate(value[key], sub, f"{at}.{key}")
+    elif kind == "array":
+        if not isinstance(value, list) or not schema["minItems"] <= len(value) <= schema["maxItems"]:
+            raise ValueError(f"{at}: неверный размер или тип массива")
+        for i, child in enumerate(value):
+            validate(child, schema["items"], f"{at}[{i}]")
+    elif kind == "integer":
+        if type(value) is not int or not schema["minimum"] <= value <= schema["maximum"]:
+            raise ValueError(f"{at}: число вне допустимого диапазона")
+    elif kind == "string":
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{at}: ожидалась непустая строка")
+
+
+class Ollama:
+    def __init__(self, model, host, timeout=900):
+        self.model, self.host, self.timeout = model, host.rstrip("/"), timeout
+        # Локальное подключение не должно проходить через системный HTTP-прокси.
+        self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def request(self, route, payload=None, timeout=None):
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(self.host + route, data=raw,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with self.http.open(req, timeout=timeout or self.timeout) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Ollama HTTP {exc.code}: {exc.read().decode('utf-8', errors='replace')}") from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise RuntimeError(f"Нет ответа от Ollama ({self.host}). Открой Ollama и повтори запуск. {exc}") from exc
+
+    def models(self):
+        return self.request("/api/tags", timeout=10).get("models", [])
+
+    def agent(self, role, task, schema, run_dir, name, seed):
+        system = ("Ты русскоязычный специалист по компьютерной безопасности. "
+                  "Все содержательные строки пиши только по-русски. "
+                  "Идентификаторы MITRE ATT&CK и ключи JSON не переводи. "
+                  "Не выдумывай реальные инциденты или результаты экспериментов. "
+                  "Формируй учебные описания действий, без исполняемого кода. " + role)
+        messages = [{"role": "system", "content": system},
+                    {"role": "user", "content": task + "\nСхема JSON ответа:\n" + dump(schema)}]
+        payload = {"model": self.model, "messages": messages, "format": schema,
+                   "stream": False, "keep_alive": "10m",
+                   "options": {"temperature": 0.2, "seed": seed,
+                               "num_ctx": 4096, "num_predict": 1800}}
+        save(run_dir / f"{name}_request.json", payload)
+        print(f"  {role} — ожидание ответа модели...", flush=True)
+        start = time.monotonic()
+        response = self.request("/api/chat", payload)
+        save(run_dir / f"{name}_response.json", response)
+        if response.get("done_reason") == "length":
+            raise ValueError(f"{role}: ответ обрезан лимитом токенов; подробности сохранены в {run_dir}")
+        value = json.loads(response["message"]["content"])
+        validate(value, schema)
+        elapsed = round(time.monotonic() - start, 2)
+        print(f"  Готово за {elapsed} с.", flush=True)
+        return value, {"seconds": elapsed, "eval_count": response.get("eval_count"),
+                       "prompt_eval_count": response.get("prompt_eval_count")}
+
+
+def rule_check(story, attack, catalog):
+    issues = []
+    if story.get("attacker_goal") and story.get("attacker_goal", "").strip().casefold() == story.get("learning_goal", "").strip().casefold():
+        issues.append("Цель злоумышленника совпадает с учебной целью; требуется содержательная проверка.")
+    for expected, step in enumerate(attack["steps"], 1):
+        if step["number"] != expected:
+            issues.append(f"Этап {expected}: нарушена нумерация.")
+        if step["technique_id"] not in catalog:
+            issues.append(f"Этап {expected}: {step['technique_id']} отсутствует в локальном справочнике.")
+    # Диагностика наблюдавшегося переключения языка. Это не полная проверка русского.
+    if re.search(r"[\u3400-\u9fff]", dump({"story": story, "attack": attack})):
+        issues.append("В сценарии обнаружены китайские иероглифы; нужна языковая проверка.")
+    return issues
+
+
+def report(bundle, catalog):
+    story, attack = bundle["story"], bundle["attack"]
+    review = bundle.get("review")
+    lines = [story["title"], "=" * len(story["title"]), "",
+             f"Организация: {story['organization']}", f"Обстановка: {story['setting']}",
+             f"Цель злоумышленника: {story['attacker_goal']}",
+             f"Учебная цель: {story['learning_goal']}", "", "Сюжетная вводная", story["opening"], ""]
+    for step in attack["steps"]:
+        technique = catalog.get(step["technique_id"], {})
+        lines += [f"Этап {step['number']} — {step['technique_id']} {technique.get('name', '')}",
+                  f"Действие: {step['action']}", f"Предпосылка: {step['prerequisite']}",
+                  f"Результат: {step['result']}", f"Обоснование привязки: {step['mapping_reason']}",
+                  f"Источник: {technique.get('url', 'Не найден в справочнике')}", ""]
+    lines += ["Проверки по правилам"]
+    lines += bundle["rule_issues"] or ["Нарушений проверяемых правил не найдено."]
+    lines += ["Это не подтверждает правильность смыслового сопоставления техник.", ""]
+    if review:
+        lines += ["Заключение агента-валидатора",
+                  f"Связность: {review['coherence']}/5; реалистичность: {review['realism']}/5; "
+                  f"учебная пригодность: {review['educational_usefulness']}/5.", review["conclusion"]]
+        for item in review["issues"]:
+            lines += [f"Этап {item['step']} (0 — весь сценарий): {item['problem']}",
+                      f"Рекомендация: {item['recommendation']}"]
+        lines += ["", "Оценки языковой модели являются предварительными и требуют ручного разбора."]
+    else:
+        lines += ["Проверка агентом-валидатором не завершена. Сценарий не проверен полностью."]
+    return "\n".join(lines) + "\n"
+
+
+def generate(args, client):
+    case = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
+    validate(case, obj({"organization": TEXT, "infrastructure": TEXT, "goal": TEXT}))
+    catalog_data = json.loads((ROOT / "data/techniques.json").read_text(encoding="utf-8"))
+    catalog = {item["id"]: item for item in catalog_data["techniques"]}
+    directory = ROOT / "results" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    directory.mkdir(parents=True)
+    save(directory / "input.json", case)
+    save(directory / "catalog.json", catalog_data)
+    bundle = {"model": args.model, "seed": args.seed, "input": case,
+              "status": "incomplete", "metrics": {}}
+    print(f"Результаты: {directory}", flush=True)
+    try:
+        story, metrics = client.agent(
+            "Генератор сюжета", "Создай короткую связную вводную для учебного сценария. "
+            "Различай цель злоумышленника (например, сделать документы недоступными) "
+            "и цель обучения участников. Не копируй учебную задачу в attacker_goal. "
+            "Не добавляй отсутствующие в задании платформы. Весь ответ — не более 130 слов. "
+            "Сюжет должен допускать цепочку действий из приложенного справочника.\n"
+            + dump(case) + "\nДоступные техники:\n" + dump(catalog_data["techniques"]),
+            STORY_SCHEMA, directory, "01_story", args.seed)
+        bundle.update(story=story)
+        bundle["metrics"]["story"] = metrics
+        save(directory / "result.json", bundle)
+        attack, metrics = client.agent(
+            "Генератор атак и техник", "На основе сюжета составь 4 последовательных этапа атаки. "
+            "Выбирай technique_id только из справочника. Учитывай предпосылки, права доступа "
+            "и результаты предыдущих этапов. Для отправки письма нужен адрес получателя, "
+            "а не физический доступ к нему. Использование учётной записи требует описанных "
+            "учётных данных; доступ к файлам не означает получение пароля. "
+            "Не считай получение доступа к рабочей станции "
+            "автоматическим доступом ко всем серверам. Каждый этап — не более 65 слов. "
+            "Не нужно использовать все техники; не добавляй новые платформы.\nЗадание:\n" + dump(case)
+            + "\nСюжет:\n" + dump(story) + "\nСправочник:\n" + dump(catalog_data["techniques"]),
+            ATTACK_SCHEMA, directory, "02_attack", args.seed)
+        bundle["attack"] = attack
+        bundle["metrics"]["attack"] = metrics
+        bundle["rule_issues"] = rule_check(story, attack, catalog)
+        save(directory / "result.json", bundle)
+        (directory / "scenario.txt").write_text(report(bundle, catalog), encoding="utf-8-sig")
+        review, metrics = client.agent(
+            "Валидатор", "Критически проверь сценарий: причинные связи, достаточность предпосылок, "
+            "права доступа, соответствие действий техникам и пригодность для учебной цели. "
+            "Не считай наличие настоящего ID доказательством корректной привязки. "
+            "Оцени каждый критерий от 1 (непригодно) до 5 (явных недостатков не обнаружено). "
+            "Укажи конкретные проблемы и исправления, либо пустой issues. Ответ до 180 слов.\n"
+            + dump({"input": case, "story": story, "attack": attack,
+                    "rule_issues": bundle["rule_issues"]})
+            + "\nСправочник:\n" + dump(catalog_data["techniques"]),
+            REVIEW_SCHEMA, directory, "03_review", args.seed)
+        bundle.update(review=review, status="completed")
+        bundle["metrics"]["review"] = metrics
+        if re.search(r"[\u3400-\u9fff]", dump(review)):
+            bundle["rule_issues"].append("В отчёте валидатора обнаружены китайские иероглифы.")
+        save(directory / "result.json", bundle)
+        (directory / "scenario.txt").write_text(report(bundle, catalog), encoding="utf-8-sig")
+        print(f"\nЦикл завершён. Открой: {directory / 'scenario.txt'}", flush=True)
+    except Exception as exc:
+        bundle["error"] = str(exc)
+        save(directory / "result.json", bundle)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Генератор сценариев киберучений — базовый прототип")
+    parser.add_argument("--check", action="store_true", help="только проверить Ollama")
+    parser.add_argument("--input", default=str(ROOT / "examples/office.json"))
+    parser.add_argument("--model", default="qwen2.5:3b")
+    parser.add_argument("--host", default="http://127.0.0.1:11434")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+    client = Ollama(args.model, args.host)
+    try:
+        models = client.models()
+        names = [m["name"] for m in models]
+        print("Ollama доступна. Модели:", ", ".join(names), flush=True)
+        if args.model not in names:
+            raise ValueError(f"Сначала скачай модель: ollama pull {args.model}")
+        if not args.check:
+            generate(args, client)
+    except (RuntimeError, ValueError, KeyError, OSError) as exc:
+        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
