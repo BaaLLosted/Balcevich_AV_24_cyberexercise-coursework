@@ -2,13 +2,110 @@
   "description": "Небольшая вручную подготовленная выборка Enterprise ATT&CK для первого прототипа. Краткие пояснения на русском составлены для проекта; это не полная база ATT&CK и не официальный перевод.",
   "checked_on": "2026-11-30",
   "techniques": [
-    {"id":"T1566.001","name":"Spearphishing Attachment","hint":"Письмо с вредоносным вложением как способ первоначального доступа. Доставка письма сама по себе не означает выполнение вложения.","url":"https://attack.mitre.org/techniques/T1566/001/"},
-    {"id":"T1566.002","name":"Spearphishing Link","hint":"Целевое фишинговое письмо со ссылкой для получения доступа. Дальнейшее выполнение или ввод данных нужно описывать отдельно.","url":"https://attack.mitre.org/techniques/T1566/002/"},
-    {"id":"T1204.002","name":"Malicious File","hint":"Пользователь открывает вредоносный файл, что приводит к выполнению кода. Само получение письма не соответствует этой технике.","url":"https://attack.mitre.org/techniques/T1204/002/"},
-    {"id":"T1078","name":"Valid Accounts","hint":"Использование действующей учётной записи злоумышленником. Нужно объяснить, откуда взялись данные доступа и какие права предоставляет запись.","url":"https://attack.mitre.org/techniques/T1078/"},
-    {"id":"T1087","name":"Account Discovery","hint":"Выявление существующих учётных записей. Знание имени пользователя само по себе не даёт возможности войти под ним.","url":"https://attack.mitre.org/techniques/T1087/"},
-    {"id":"T1083","name":"File and Directory Discovery","hint":"Поиск файлов и каталогов для определения дальнейших действий. Требуются доступ к системе и соответствующие права.","url":"https://attack.mitre.org/techniques/T1083/"},
-    {"id":"T1005","name":"Data from Local System","hint":"Сбор интересующих злоумышленника данных из локальной системы. Не тождественен передаче данных за пределы организации.","url":"https://attack.mitre.org/techniques/T1005/"},
-    {"id":"T1486","name":"Data Encrypted for Impact","hint":"Шифрование данных ради нарушения доступности. Следует указать, какие файлы доступны злоумышленнику для изменения.","url":"https://attack.mitre.org/techniques/T1486/"}
-  ]
+    {
+      "id": "T1566.001",
+      "name": "Spearphishing Attachment",
+      "hint": "Письмо с вредоносным вложением как способ первоначального доступа. Доставка письма сама по себе не означает выполнение вложения.",
+      "url": "https://attack.mitre.org/techniques/T1566/001/",
+      "requires": [
+        "recipient_address_known",
+        "email_delivery_available"
+      ],
+      "provides": [
+        "attachment_delivered"
+      ]
+    },
+    {
+      "id": "T1566.002",
+      "name": "Spearphishing Link",
+      "hint": "Целевое фишинговое письмо со ссылкой для получения доступа. Дальнейшее выполнение или ввод данных нужно описывать отдельно.",
+      "url": "https://attack.mitre.org/techniques/T1566/002/",
+      "requires": [
+        "recipient_address_known",
+        "email_delivery_available"
+      ],
+      "provides": [
+        "link_delivered"
+      ]
+    },
+    {
+      "id": "T1204.002",
+      "name": "Malicious File",
+      "hint": "Пользователь открывает вредоносный файл, что приводит к выполнению кода. Само получение письма не соответствует этой технике.",
+      "url": "https://attack.mitre.org/techniques/T1204/002/",
+      "requires": [
+        "attachment_delivered"
+      ],
+      "provides": [
+        "code_execution"
+      ]
+    },
+    {
+      "id": "T1078",
+      "name": "Valid Accounts",
+      "hint": "Использование действующей учётной записи злоумышленником. Нужно объяснить, откуда взялись данные доступа и какие права предоставляет запись.",
+      "url": "https://attack.mitre.org/techniques/T1078/",
+      "requires": [
+        "credentials_available"
+      ],
+      "provides": [
+        "authenticated_session"
+      ]
+    },
+    {
+      "id": "T1087",
+      "name": "Account Discovery",
+      "hint": "Выявление существующих учётных записей. Знание имени пользователя само по себе не даёт возможности войти под ним.",
+      "url": "https://attack.mitre.org/techniques/T1087/",
+      "requires": [
+        "code_execution"
+      ],
+      "provides": [
+        "accounts_discovered"
+      ]
+    },
+    {
+      "id": "T1083",
+      "name": "File and Directory Discovery",
+      "hint": "Поиск файлов и каталогов для определения дальнейших действий. Требуются доступ к системе и соответствующие права.",
+      "url": "https://attack.mitre.org/techniques/T1083/",
+      "requires": [
+        "code_execution",
+        "local_documents_exist",
+        "user_can_read_documents"
+      ],
+      "provides": [
+        "files_discovered"
+      ]
+    },
+    {
+      "id": "T1005",
+      "name": "Data from Local System",
+      "hint": "Сбор интересующих злоумышленника данных из локальной системы. Не тождественен передаче данных за пределы организации.",
+      "url": "https://attack.mitre.org/techniques/T1005/",
+      "requires": [
+        "code_execution",
+        "files_discovered",
+        "user_can_read_documents"
+      ],
+      "provides": [
+        "data_collected"
+      ]
+    },
+    {
+      "id": "T1486",
+      "name": "Data Encrypted for Impact",
+      "hint": "Шифрование данных ради нарушения доступности. Следует указать, какие файлы доступны злоумышленнику для изменения.",
+      "url": "https://attack.mitre.org/techniques/T1486/",
+      "requires": [
+        "code_execution",
+        "files_discovered",
+        "user_can_modify_documents"
+      ],
+      "provides": [
+        "documents_unavailable"
+      ]
+    }
+  ],
+  "rules_note": "requires/provides — упрощённые правила проекта для локальных учебных сценариев. Это не официальные предусловия MITRE ATT&CK. Для T1204.002 рассматривается полученное по почте вложение; выполнение предполагает описанный в сценарии механизм запуска. code_execution относится к правам пользователя, а не администратора. Поддерживаемые способы получения фактов ограничены составом справочника. Другие способы требуют расширения правил."
 }

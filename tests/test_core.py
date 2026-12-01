@@ -10,7 +10,9 @@ class ValidationTests(unittest.TestCase):
 
     def test_rejects_boolean_score(self):
         value = {"coherence": True, "realism": 4, "educational_usefulness": 4,
-                 "issues": [], "conclusion": "Тест"}
+                 "issues": [], "conclusion": "Тест",
+                 "checks": {"access_consistency": "pass", "goal_reached": "pass",
+                            "technique_mapping": "pass"}}
         with self.assertRaises(ValueError):
             validate(value, REVIEW_SCHEMA)
 
