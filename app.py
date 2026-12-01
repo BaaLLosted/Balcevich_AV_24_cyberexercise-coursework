@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from domain import FACTS, check_dependencies, assessment_status
+from domain import FACTS, check_dependencies, assessment_status, plan_techniques
 
 ROOT = Path(__file__).resolve().parent
 TEXT = {"type": "string", "minLength": 1}
@@ -42,7 +42,7 @@ STEP_SCHEMA = obj({
     "result": TEXT, "mapping_reason": TEXT,
     "requires": arr(FACT, 0, len(FACTS)), "provides": arr(FACT, 0, len(FACTS)),
 })
-ATTACK_SCHEMA = obj({"steps": arr(STEP_SCHEMA, 4, 6)})
+ATTACK_SCHEMA = obj({"steps": arr(STEP_SCHEMA, 1, 6)})
 REVIEW_SCHEMA = obj({
     "checks": obj({key: {"type": "string", "enum": ["pass", "fail", "uncertain"]}
                    for key in ("access_consistency", "goal_reached", "technique_mapping")}),
@@ -61,6 +61,38 @@ def dump(value):
 
 def save(path, value):
     path.write_text(dump(value), encoding="utf-8")
+
+
+def description_schema(plan):
+    return obj({f"step_{i}": obj({
+        "technique_id": {"type": "string", "enum": [identifier]},
+        "action": TEXT,
+        "prerequisite": {**TEXT, "description": "Предпосылка простыми словами по-русски"},
+        "result": TEXT, "mapping_reason": TEXT,
+    }) for i, identifier in enumerate(plan, 1)})
+
+
+def materialize_attack(descriptions, plan, catalog):
+    """Сохраняет текст агента и добавляет формальные данные из плана.
+
+    Не подменяет текст: исходный ответ модели отдельно сохранён в журнале.
+    """
+    validate(descriptions, description_schema(plan))
+    steps = []
+    for i, identifier in enumerate(plan, 1):
+        steps.append({"number": i, **descriptions[f"step_{i}"],
+                      "requires": list(catalog[identifier]["requires"]),
+                      "provides": list(catalog[identifier]["provides"])})
+    attack = {"steps": steps}
+    validate(attack, ATTACK_SCHEMA)
+    return attack
+
+
+def load_case_and_catalog(input_path):
+    case = json.loads(Path(input_path).read_text(encoding="utf-8-sig"))
+    validate(case, CASE_SCHEMA)
+    data = json.loads((ROOT / "data/techniques.json").read_text(encoding="utf-8"))
+    return case, data, {item["id"]: item for item in data["techniques"]}
 
 
 def validate(value, schema, at="response"):
@@ -200,48 +232,57 @@ def report(bundle, catalog):
 
 
 def generate(args, client):
-    case = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
-    validate(case, CASE_SCHEMA)
-    catalog_data = json.loads((ROOT / "data/techniques.json").read_text(encoding="utf-8"))
-    catalog = {item["id"]: item for item in catalog_data["techniques"]}
+    case, catalog_data, catalog = load_case_and_catalog(args.input)
     directory = ROOT / "results" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     directory.mkdir(parents=True)
     save(directory / "input.json", case)
     save(directory / "catalog.json", catalog_data)
     bundle = {"model": args.model, "seed": args.seed, "input": case,
-              "pipeline_version": 2, "status": "incomplete", "assessment": "not_reviewed", "metrics": {}}
+              "pipeline_version": 3, "assessment_policy_version": 2,
+              "status": "incomplete", "assessment": "not_reviewed", "metrics": {}}
     compact_catalog = [{k: item[k] for k in ("id", "hint", "requires", "provides")}
                        for item in catalog_data["techniques"]]
     print(f"Результаты: {directory}", flush=True)
     try:
+        plan = plan_techniques(case.get("initial_facts", []), case.get("required_outcomes", []), catalog)
+        bundle["plan"] = plan
+        save(directory / "plan.json", plan)
+        save(directory / "result.json", bundle)
+        print("  Допустимый план: " + " → ".join(plan), flush=True)
+        readable_plan = [{"number": i, "technique_id": identifier,
+                          "meaning": catalog[identifier]["hint"],
+                          "conditions": [FACTS[f] for f in catalog[identifier]["requires"]],
+                          "effects": [FACTS[f] for f in catalog[identifier]["provides"]]}
+                         for i, identifier in enumerate(plan, 1)]
         story, metrics = client.agent(
             "Генератор сюжета", "Создай короткую связную вводную для учебного сценария. "
             "Различай цель злоумышленника (например, сделать документы недоступными) "
             "и цель обучения участников. Не копируй учебную задачу в attacker_goal. "
             "Не добавляй отсутствующие в задании платформы. Весь ответ — не более 130 слов. "
-            "Сюжет должен допускать цепочку действий из приложенного справочника.\n"
-            + dump(case) + "\nДоступные техники:\n" + dump(compact_catalog),
+            "Вводная должна содержать контекст организации, мотив злоумышленника, "
+            "правдоподобный повод инцидента и последствия для организации. "
+            "Сюжет должен соответствовать выбранному плану: не добавляй отсутствующие в нём "
+            "кражу паролей или входы в другие системы.\n"
+            + dump(case) + "\nВыбранный план:\n" + dump(readable_plan),
             STORY_SCHEMA, directory, "01_story", args.seed)
         bundle.update(story=story)
         bundle["metrics"]["story"] = metrics
         save(directory / "result.json", bundle)
-        attack, metrics = client.agent(
-            "Генератор атак и техник", "На основе сюжета составь от 4 до 6 последовательных этапов атаки. "
-            "Факты initial_facts даны до начала атаки. Каждый этап требует факты requires "
-            "и добавляет provides. Копируй requires/provides выбранной техники точно из справочника. "
-            "Можно применять технику только когда все её requires уже получены. "
-            "Все required_outcomes должны быть достигнуты в конце. Не придумывай новые факты. "
+        descriptions, metrics = client.agent(
+            "Генератор атак и техник", "Опиши каждый этап переданного допустимого плана, "
+            "сохраняя его порядок, идентификаторы и количество этапов. "
+            "Это вычисленный план, а не пример. Не добавляй этапов, доступов или учётных данных. "
+            "Для каждого step_N верни только указанные в схеме поля. "
+            "Текст всех пяти полей пиши по-русски, кроме фиксированного technique_id. "
             "Одному этапу должно соответствовать одно основное действие техники. "
             "Поиск файлов T1083 не включает шифрование; шифрование выделяй в этап T1486. "
-            "Выбирай technique_id только из справочника. Учитывай предпосылки, права доступа "
-            "и результаты предыдущих этапов. Для отправки письма нужен адрес получателя, "
-            "а не физический доступ к нему. Использование учётной записи требует описанных "
-            "учётных данных; доступ к файлам не означает получение пароля. "
-            "Не считай получение доступа к рабочей станции "
-            "автоматическим доступом ко всем серверам. Каждый этап — не более 50 слов. "
-            "Не нужно использовать все техники; не добавляй новые платформы.\nЗадание:\n" + dump(case)
-            + "\nСюжет:\n" + dump(story) + "\nСправочник:\n" + dump(compact_catalog),
-            ATTACK_SCHEMA, directory, "02_attack", args.seed)
+            "В этапе T1204.002 опиши действие пользователя, приводящее к запуску: "
+            "само получение файла не означает выполнение кода. "
+            "Результат этапа не должен предвосхищать последующие действия. "
+            "Каждый этап — не более 65 слов. Не добавляй новые платформы.\nЗадание:\n" + dump(case)
+            + "\nСюжет:\n" + dump(story) + "\nПлан:\n" + dump(readable_plan),
+            description_schema(plan), directory, "02_attack", args.seed)
+        attack = materialize_attack(descriptions, plan, catalog)
         bundle["attack"] = attack
         bundle["metrics"]["attack"] = metrics
         bundle["rule_issues"] = rule_check(story, attack, catalog)
@@ -263,6 +304,9 @@ def generate(args, client):
             "Замечания правил нельзя отменять высокими оценками: при наличии проблем ставь fail "
             "в соответствующем checks и объясняй проблему. При нехватке данных — uncertain. "
             "Новые инструменты и дополнительные детали не являются обязательными сами по себе. "
+            "Учитывай все initial_facts: не требуй заново объяснять уже заданные условия "
+            "(например, известный адрес получателя). Различай отсутствие сведений "
+            "и противоречие. Если нужна только детализация — uncertain, а не fail. "
             "Не считай наличие настоящего ID доказательством корректной привязки. "
             "Оцени каждый критерий от 1 (непригодно) до 5 (явных недостатков не обнаружено). "
             "Укажи конкретные проблемы и исправления, либо пустой issues. Ответ до 180 слов.\n"
@@ -278,6 +322,7 @@ def generate(args, client):
         save(directory / "result.json", bundle)
         (directory / "scenario.txt").write_text(report(bundle, catalog), encoding="utf-8-sig")
         print(f"\nЦикл завершён. Открой: {directory / 'scenario.txt'}", flush=True)
+        return directory
     except Exception as exc:
         bundle["error"] = str(exc)
         save(directory / "result.json", bundle)
@@ -287,6 +332,7 @@ def generate(args, client):
 def main():
     parser = argparse.ArgumentParser(description="Генератор сценариев киберучений — базовый прототип")
     parser.add_argument("--check", action="store_true", help="только проверить Ollama")
+    parser.add_argument("--plan-only", action="store_true", help="построить план без Ollama")
     parser.add_argument("--input", default=str(ROOT / "examples/office.json"))
     parser.add_argument("--model", default="qwen2.5:3b")
     parser.add_argument("--host", default="http://127.0.0.1:11434")
@@ -294,6 +340,11 @@ def main():
     args = parser.parse_args()
     client = Ollama(args.model, args.host)
     try:
+        if args.plan_only:
+            case, _, catalog = load_case_and_catalog(args.input)
+            print(" → ".join(plan_techniques(case.get("initial_facts", []),
+                                            case.get("required_outcomes", []), catalog)))
+            return 0
         models = client.models()
         names = [m["name"] for m in models]
         print("Ollama доступна. Модели:", ", ".join(names), flush=True)

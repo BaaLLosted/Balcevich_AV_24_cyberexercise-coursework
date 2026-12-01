@@ -1,0 +1,32 @@
+[
+  {
+    "id": "office",
+    "file": "office.json",
+    "expected_plannable": true
+  },
+  {
+    "id": "library",
+    "file": "library_collection.json",
+    "expected_plannable": true
+  },
+  {
+    "id": "studio",
+    "file": "studio_discovery.json",
+    "expected_plannable": true
+  },
+  {
+    "id": "existing_access",
+    "file": "lab_existing_access.json",
+    "expected_plannable": true
+  },
+  {
+    "id": "combined",
+    "file": "university_combined.json",
+    "expected_plannable": true
+  },
+  {
+    "id": "read_only_negative",
+    "file": "read_only_negative.json",
+    "expected_plannable": false
+  }
+]

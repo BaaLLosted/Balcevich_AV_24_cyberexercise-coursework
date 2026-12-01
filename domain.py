@@ -1,4 +1,6 @@
 """Явные учебные предпосылки и эффекты; это правила проекта, не спецификация MITRE."""
+from collections import deque
+
 FACTS = {
     "recipient_address_known": "Известен адрес получателя",
     "email_delivery_available": "Возможно доставить письмо получателю",
@@ -15,6 +17,41 @@ FACTS = {
     "data_collected": "Собраны копии локальных данных",
     "documents_unavailable": "Целевые документы стали недоступны",
 }
+
+
+def plan_techniques(initial_facts, required_outcomes, catalog, max_steps=6):
+    """Кратчайший допустимый план в ограниченной монотонной модели фактов.
+
+    Перебираются состояния, а не заранее прописанные цепочки техник.
+    Порядок справочника разрешает равенство нескольких кратчайших планов.
+    Невозможная цель не заменяется приблизительно похожим сценарием.
+    """
+    initial, goals = frozenset(initial_facts), set(required_outcomes)
+    if not goals:
+        raise ValueError("Для планирования укажи required_outcomes во входном задании.")
+    if goals <= initial:
+        raise ValueError("Конечные результаты уже заданы в initial_facts: атака не требуется.")
+    queue = deque([(initial, [])])
+    visited = {initial}
+    while queue:
+        state, path = queue.popleft()
+        if len(path) >= max_steps:
+            continue
+        for identifier, tech in catalog.items():
+            required, provided = set(tech['requires']), set(tech['provides'])
+            if not required <= state or provided <= state:
+                continue
+            following = state | provided
+            if following in visited:
+                continue
+            extended = path + [identifier]
+            if goals <= following:
+                return extended
+            visited.add(following)
+            queue.append((following, extended))
+    raise ValueError("Цель недостижима в текущем справочнике и начальных условиях "
+                     f"за {max_steps} этапов. Уточни задание или расширь правила; "
+                     "добавлять отсутствующий доступ автоматически нельзя.")
 
 
 def check_dependencies(attack, initial_facts, required_outcomes, catalog):
@@ -75,8 +112,10 @@ def check_dependencies(attack, initial_facts, required_outcomes, catalog):
 def assessment_status(rule_issues, review):
     if not review:
         return "not_reviewed"
-    if rule_issues or any(x == "fail" for x in review["checks"].values()):
+    if rule_issues:
         return "requires_revision"
-    if review["issues"] or any(x == "uncertain" for x in review["checks"].values()):
+    # Отрицательное заключение LLM — сигнал для человека, не доказанная ошибка.
+    # Сохраняем его полностью, но не приравниваем к нарушению правил состояния.
+    if review["issues"] or any(x != "pass" for x in review["checks"].values()):
         return "needs_manual_review"
     return "no_issues_detected"

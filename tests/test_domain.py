@@ -63,6 +63,13 @@ class DomainChecks(unittest.TestCase):
                   'coherence': 5, 'realism': 5, 'educational_usefulness': 5}
         self.assertEqual(assessment_status(['Missing prerequisite'], review), 'requires_revision')
 
+    def test_llm_failure_requires_human_review_without_hiding_finding(self):
+        review = {'checks': {'access_consistency': 'fail', 'goal_reached': 'pass',
+                             'technique_mapping': 'pass'},
+                  'issues': [{'problem': 'Проверить адрес получателя'}]}
+        self.assertEqual(assessment_status([], review), 'needs_manual_review')
+        self.assertEqual(len(review['issues']), 1)
+
     def test_schema_rejects_invented_state_fact(self):
         case = {'organization': 'Тест', 'infrastructure': 'Windows', 'goal': 'Тест',
                 'initial_facts': ['admin_access_appeared_by_magic'],
